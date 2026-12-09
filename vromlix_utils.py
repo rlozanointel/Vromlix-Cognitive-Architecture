@@ -53,6 +53,26 @@ logging.getLogger("httpx").setLevel(logging.ERROR)
 os.environ["GRPC_VERBOSITY"] = "ERROR"
 os.environ["GLOG_MINLOGLEVEL"] = "2"
 
+# Cuotas reales verificadas en Google AI Studio (noviembre 2026):
+# - Cubetas de alto razonamiento / calidad (20 RPD / 5 RPM / 250K TPM, reinicio ~02:00 AM CST):
+#     1) gemini-4-hydrogen (20 RPD)
+#     2) gemini-3.8-flash (20 RPD; reemplazo oficial de gemini-3.7-flash deprecated oct 2026)
+#     3) gemini-3-flash-preview (20 RPD, model: gemini-3-flash)
+#     4) gemini-3.6-flash (20 RPD, compartida con alias legacy gemini-3.5-flash)
+# - Cubetas ligeras de alto volumen (500 RPD / 15 RPM / 250K TPM):
+#     5) gemini-3.5-flash-lite (500 RPD, cubeta independiente ligera)
+# - Modelos con limit: 0 en Free Tier (NO incluidos):
+#     gemini-4-argon, gemini-4-carbon, gemini-4-neon, gemini-omni-*, gemini-3.1-pro*
+FREE_TIER_MODEL_QUOTAS: dict[str, dict[str, Any]] = {
+    "gemini-4-hydrogen": {"rpd": 20, "rpm": 5, "bucket": "gemini-4-hydrogen", "track": "sota"},
+    "gemini-3.8-flash": {"rpd": 20, "rpm": 5, "bucket": "gemini-3.8-flash", "track": "sota"},
+    "gemini-3.7-flash": {"rpd": 20, "rpm": 5, "bucket": "gemini-3.8-flash", "track": "sota_deprecated"},
+    "gemini-3-flash-preview": {"rpd": 20, "rpm": 5, "bucket": "gemini-3-flash", "track": "fast"},
+    "gemini-3.6-flash": {"rpd": 20, "rpm": 5, "bucket": "gemini-3.6-flash", "track": "fast"},
+    "gemini-3.5-flash": {"rpd": 20, "rpm": 5, "bucket": "gemini-3.6-flash", "track": "legacy_alias"},
+    "gemini-3.5-flash-lite": {"rpd": 500, "rpm": 15, "bucket": "gemini-3.5-flash-lite", "track": "volumen"},
+}
+
 
 class VromlixUsage:
     """Normalizes token counting between Google and OpenAI/GitHub."""
@@ -292,12 +312,46 @@ class ActiveKeyManager:
         now = time.time()
         error_lower = error_msg.lower()
 
-        if "quota" in error_lower or "exhausted" in error_lower or "daily" in error_lower:
+        if any(
+            tok in error_lower
+            for tok in [
+                "limit: 0",
+                "for a region",
+                "permission_denied",
+                "api key not valid",
+                "api_key_invalid",
+                "free tier is not available",
+                "403",
+            ]
+        ):
             duration = 86400.0
-            logging.warning("🔴 [KeyManager] Daily quota exhausted. Key suspended for 24h.")
+            logging.warning("🔴 [KeyManager] Dead/blocked/limit:0 key detected. Key suspended for 24h.")
+        elif (
+            "per day" in error_lower
+            or "perday" in error_lower
+            or "generaterequestsperday" in error_lower
+            or "daily" in error_lower
+        ):
+            m_ret = re.search(r"retry in\s+(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", error_lower)
+            if m_ret:
+                rh = int(m_ret.group(1) or 0)
+                rm = int(m_ret.group(2) or 0)
+                rs = float(m_ret.group(3) or 0)
+                duration = max(3600.0, min(86400.0, rh * 3600.0 + rm * 60.0 + rs + 15.0))
+            else:
+                duration = 3600.0
+            logging.warning(
+                f"🔴 [KeyManager] Daily 20 RPD exhausted. Key suspended for {duration / 3600.0:.1f}h."
+            )
+        elif "quota" in error_lower or "exhausted" in error_lower:
+            duration = 75.0
+            logging.warning("🟡 [KeyManager] RPM/TPM rate limit (429). Key suspended for 75s.")
+        elif "503" in error_lower or "unavailable" in error_lower or "high demand" in error_lower:
+            duration = 25.0
+            logging.warning("🟡 [KeyManager] Temporary saturation (503). Key suspended for 25s.")
         else:
             duration = 300.0
-            logging.warning("🟡 [KeyManager] Temporary saturation (503/RPM). Key suspended for 5m.")
+            logging.warning("🟡 [KeyManager] Temporary saturation (Error). Key suspended for 5m.")
 
         if key in self.suspended_until:
             suspend_time = now + duration
@@ -318,7 +372,7 @@ class ActiveKeyManager:
                         logging.error(f"Error saving suspension to DB: {e}")
 
             self.recent_failures = [f for f in self.recent_failures if now - f < 60]
-            if len(self.recent_failures) > 5:
+            if len(self.keys) < 10 and len(self.recent_failures) > 5:
                 logging.warning(
                     "🛑 [KeyManager] Multiple failures detected. Tactical 15s pause "
                     "to prevent IP ban."
@@ -413,15 +467,32 @@ class VromlixOrchestrator:
         # Load environment variables from .env files
         self._load_env()
 
-        # Load keys from env (GEMINI_API_KEYS) or fallback to config
+        # Load keys from env (GEMINI_API_KEYS) or fallback to config (preferring valid_keys.json)
         keys_list = []
         if "GEMINI_API_KEYS" in os.environ:
             keys_list = [k.strip() for k in os.environ["GEMINI_API_KEYS"].split(",") if k.strip()]
         if not keys_list and self.config:
-            keys_list = getattr(self.config, "LISTA_DE_APIS", [])
+            keys_list = list(getattr(self.config, "LISTA_DE_APIS", []))
+
+        if len(keys_list) > 1 or not keys_list:
+            valid_keys_file = self.paths.scripts / "genealogia" / "valid_keys.json"
+            try:
+                if valid_keys_file.exists():
+                    healthy = json.loads(valid_keys_file.read_text(encoding="utf-8"))
+                    if isinstance(healthy, list) and healthy:
+                        healthy_clean = [str(k).strip() for k in healthy if str(k).strip()]
+                        # Preserve interleaved-by-account order from valid_keys.json
+                        if keys_list:
+                            cfg_set = set(keys_list)
+                            filtered = [k for k in healthy_clean if k in cfg_set]
+                            keys_list = filtered if filtered else healthy_clean
+                        else:
+                            keys_list = healthy_clean
+            except Exception as e:
+                logging.debug(f"Could not filter valid_keys.json: {e}")
 
         api_db_path = str(self.paths.databases / "vromlix_api_manager.sqlite")
-        self.key_manager = ActiveKeyManager(keys_list, cooldown_seconds=61.0, db_path=api_db_path)
+        self.key_manager = ActiveKeyManager(keys_list, cooldown_seconds=5.0, db_path=api_db_path)
 
         # NUEVO: Rotador SOTA para tus 6 cuentas de Groq
         groq_keys_list = []
@@ -441,6 +512,8 @@ class VromlixOrchestrator:
 
         self._model_cache = {}
         self._circuit_breakers: dict[str, CircuitBreaker] = {}
+        import ssl
+        self._ssl_ctx = ssl.create_default_context()
 
         # SOTA LOCAL EMBEDDER (Dinámico desde Config)
         self._local_embedder = None
@@ -579,7 +652,11 @@ class VromlixOrchestrator:
             return self._model_cache[cache_key]
 
         if not self.config and normalized_role in ["VOLUMEN", "PRECISION", "MASIVO"]:
-            model = "gemini-3.1-flash-lite-preview"
+            model = (
+                "gemini-3.8-flash"
+                if normalized_role == "PRECISION"
+                else "gemini-3.5-flash-lite"
+            )
             self._model_cache[cache_key] = model
             return model
 
@@ -829,174 +906,327 @@ class VromlixOrchestrator:
                 }
             )
 
+        from typing import get_args, get_origin
+        from pydantic import BaseModel, create_model
+
+        def _unwrap_response_model(rm: Any):
+            """Wraps list[BaseModel] into a Pydantic object wrapper for clean structured output across providers."""
+            if rm is not None and get_origin(rm) is list:
+                args = get_args(rm)
+                inner = args[0] if args else Any
+                wrapper = create_model("VromlixListWrapper", items=(list[inner], ...))
+                return wrapper, True
+            return rm, False
+
         last_error = None
         for prov in providers:
             if not prov["model"]:
                 continue
 
-            cb = self._circuit_breakers.setdefault(prov["id"], CircuitBreaker())
+            cb = self._circuit_breakers.setdefault(
+                prov["id"],
+                CircuitBreaker(failure_threshold=5, recovery_timeout=15.0)
+                if prov["id"] == "google"
+                else CircuitBreaker(),
+            )
             if not cb.can_execute():
                 logging.warning(f"⚡ Circuit OPEN for {prov['id']}. Skipping to next fallback.")
                 continue
 
+            api_key = None
             try:
                 match prov["id"]:
                     case "groq":
-                        import instructor
                         from openai import OpenAI
 
                         api_key = self.get_api_key(provider="groq")
                         if not api_key:
                             continue
-                        client_groq = OpenAI(
+                        with OpenAI(
                             base_url="https://api.groq.com/openai/v1", api_key=api_key
-                        )
+                        ) as client_groq:
+                            if response_model:
+                                import instructor
 
-                        if response_model:
-                            instr_groq = instructor.from_openai(
-                                client_groq, mode=instructor.Mode.JSON
-                            )
-                            res = instr_groq.chat.completions.create(
+                                target_model, is_list_wrapper = _unwrap_response_model(response_model)
+                                instr_groq = instructor.from_openai(
+                                    client_groq, mode=instructor.Mode.JSON
+                                )
+                                res = instr_groq.chat.completions.create(
+                                    model=prov["model"],
+                                    messages=[
+                                        {"role": "system", "content": system_prompt},
+                                        {"role": "user", "content": user_prompt},
+                                    ],
+                                    response_model=target_model,
+                                    max_retries=1,
+                                )
+                                cb.record_success()
+                                return res.items if is_list_wrapper else res
+
+                            resp_groq = client_groq.chat.completions.create(
                                 model=prov["model"],
                                 messages=[
                                     {"role": "system", "content": system_prompt},
                                     {"role": "user", "content": user_prompt},
                                 ],
-                                response_model=response_model,
+                                temperature=0.1,
+                            )
+                            text = resp_groq.choices[0].message.content or ""
+                            _usage = resp_groq.usage
+                            usage = VromlixUsage(
+                                _usage.prompt_tokens if _usage else 0,
+                                _usage.completion_tokens if _usage else 0,
                             )
                             cb.record_success()
-                            return res
-
-                        resp_groq = client_groq.chat.completions.create(
-                            model=prov["model"],
-                            messages=[
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            temperature=0.1,
-                        )
-                        text = resp_groq.choices[0].message.content or ""
-                        _usage = resp_groq.usage
-                        usage = VromlixUsage(
-                            _usage.prompt_tokens if _usage else 0,
-                            _usage.completion_tokens if _usage else 0,
-                        )
-                        cb.record_success()
-                        return VromlixResponse(text, "", usage)
+                            return VromlixResponse(text, "", usage)
 
                     case "google":
-                        import instructor
+                        import urllib.error
+                        import urllib.request
+
+                        max_key_attempts = min(14, max(1, len(self.key_manager.keys)))
+                        google_last_err = None
+                        use_lightweight_rest = (not tools) and (not thinking)
+                        target_model, is_list_wrapper = _unwrap_response_model(response_model)
+                        is_pydantic_schema = (
+                            response_model is not None
+                            and isinstance(target_model, type)
+                            and issubclass(target_model, BaseModel)
+                        )
+
+                        if use_lightweight_rest and (response_model is None or is_pydantic_schema):
+                            url_tpl = f"https://generativelanguage.googleapis.com/v1beta/models/{prov['model']}:generateContent?key={{key}}"
+                            gen_cfg: dict[str, Any] = {"temperature": 0.1 if is_pydantic_schema else 0.2}
+                            if is_pydantic_schema:
+                                gen_cfg["responseMimeType"] = "application/json"
+                                gen_cfg["responseJsonSchema"] = target_model.model_json_schema()
+                            req_body: dict[str, Any] = {
+                                "contents": [{"parts": [{"text": user_prompt}]}],
+                                "generationConfig": gen_cfg,
+                            }
+                            if system_prompt:
+                                req_body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+                            encoded_body = json.dumps(req_body).encode("utf-8")
+
+                            for _attempt in range(max_key_attempts):
+                                api_key = self.get_api_key(provider="gemini")
+                                if not api_key:
+                                    break
+                                try:
+                                    req = urllib.request.Request(
+                                        url_tpl.format(key=api_key),
+                                        data=encoded_body,
+                                        headers={"Content-Type": "application/json"},
+                                    )
+                                    with urllib.request.urlopen(req, timeout=30, context=self._ssl_ctx) as resp:
+                                        res_data = json.loads(resp.read().decode("utf-8"))
+                                    cand = (res_data.get("candidates") or [{}])[0]
+                                    parts = (cand.get("content") or {}).get("parts") or []
+                                    raw_text = "".join(p.get("text", "") for p in parts).strip()
+                                    if is_pydantic_schema:
+                                        raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text).strip()
+                                        parsed = target_model.model_validate_json(raw_json)
+                                        cb.record_success()
+                                        return parsed.items if is_list_wrapper else parsed
+                                    usage_meta = res_data.get("usageMetadata") or {}
+                                    usage = VromlixUsage(
+                                        usage_meta.get("promptTokenCount", 0),
+                                        usage_meta.get("candidatesTokenCount", 0),
+                                    )
+                                    cb.record_success()
+                                    return VromlixResponse(raw_text, "", usage)
+                                except urllib.error.HTTPError as he:
+                                    err_body = ""
+                                    try:
+                                        err_body = he.read().decode("utf-8", errors="ignore")
+                                    except Exception:
+                                        pass
+                                    ge_str = f"HTTP {he.code}: {err_body[:300]}"
+                                    google_last_err = RuntimeError(ge_str)
+                                    if he.code in (429, 503, 403, 400):
+                                        self.report_exhaustion(api_key, provider="gemini", error_msg=ge_str)
+                                        time.sleep(0.35)
+                                        continue
+                                    raise google_last_err from he
+                                except Exception as ge:
+                                    google_last_err = ge
+                                    ge_str = str(ge)
+                                    ge_lower = ge_str.lower()
+                                    if any(
+                                        tok in ge_lower
+                                        for tok in [
+                                            "429", "quota", "503", "overloaded", "rate_limit",
+                                            "403", "permission_denied", "api key not valid",
+                                            "api_key_invalid", "resource_exhausted", "timed out", "timeout",
+                                        ]
+                                    ):
+                                        self.report_exhaustion(api_key, provider="gemini", error_msg=ge_str)
+                                        time.sleep(0.35)
+                                        continue
+                                    raise
+
+                            raise RuntimeError(f"Google keys exhausted/failed: {google_last_err}")
+
                         from google import genai
                         from google.genai import types
 
-                        api_key = self.get_api_key(provider="gemini")
-                        if not api_key:
-                            continue
-                        client = genai.Client(
-                            api_key=api_key,
-                            http_options=types.HttpOptions(api_version="v1alpha"),
-                        )
+                        for _attempt in range(max_key_attempts):
+                            api_key = self.get_api_key(provider="gemini")
+                            if not api_key:
+                                break
+                            try:
+                                with genai.Client(
+                                    api_key=api_key,
+                                    http_options=types.HttpOptions(api_version="v1alpha"),
+                                ) as client:
+                                    if response_model:
+                                        if is_pydantic_schema:
+                                            resp = client.models.generate_content(
+                                                model=prov["model"],
+                                                contents=user_prompt,
+                                                config=types.GenerateContentConfig(
+                                                    system_instruction=system_prompt,
+                                                    temperature=0.1,
+                                                    response_mime_type="application/json",
+                                                    response_schema=target_model,
+                                                ),
+                                            )
+                                            raw_json = (resp.text or "").strip()
+                                            raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json).strip()
+                                            parsed = target_model.model_validate_json(raw_json)
+                                            cb.record_success()
+                                            return parsed.items if is_list_wrapper else parsed
+                                        else:
+                                            import instructor
 
-                        if response_model:
-                            instr = instructor.from_genai(
-                                client, mode=instructor.Mode.GENAI_STRUCTURED_OUTPUTS
-                            )
-                            res = instr.chat.completions.create(
-                                model=prov["model"],
-                                messages=[
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": user_prompt},
-                                ],
-                                response_model=response_model,
-                            )
-                            cb.record_success()
-                            return res
+                                            instr = instructor.from_genai(
+                                                client, mode=instructor.Mode.GENAI_STRUCTURED_OUTPUTS
+                                            )
+                                            res = instr.chat.completions.create(
+                                                model=prov["model"],
+                                                messages=[
+                                                    {"role": "system", "content": system_prompt},
+                                                    {"role": "user", "content": user_prompt},
+                                                ],
+                                                response_model=response_model,
+                                                max_retries=1,
+                                            )
+                                            cb.record_success()
+                                            return res
 
-                        resp = client.models.generate_content(
-                            model=prov["model"],
-                            contents=user_prompt,
-                            config=types.GenerateContentConfig(
-                                system_instruction=system_prompt,
-                                temperature=0.2,
-                                tools=tools,
-                                thinking_config=(
-                                    types.ThinkingConfig(include_thoughts=True)
-                                    if thinking
-                                    else None
-                                ),
-                            ),
-                        )
-                        text, thoughts = "", ""
-                        candidate = resp.candidates[0] if resp.candidates else None
-                        if candidate and candidate.content and candidate.content.parts:
-                            for part in candidate.content.parts:
-                                part_text: str = part.text or ""
-                                if getattr(part, "thought", False):
-                                    thoughts += part_text
-                                elif part_text:
-                                    text += part_text
-                        cb.record_success()
-                        return VromlixResponse(
-                            text or (resp.text or ""), thoughts, resp.usage_metadata
-                        )
+                                    resp = client.models.generate_content(
+                                        model=prov["model"],
+                                        contents=user_prompt,
+                                        config=types.GenerateContentConfig(
+                                            system_instruction=system_prompt,
+                                            temperature=0.2,
+                                            tools=tools,
+                                            thinking_config=(
+                                                types.ThinkingConfig(include_thoughts=True)
+                                                if thinking
+                                                else None
+                                            ),
+                                        ),
+                                    )
+                                    text, thoughts = "", ""
+                                    candidate = resp.candidates[0] if resp.candidates else None
+                                    if candidate and candidate.content and candidate.content.parts:
+                                        for part in candidate.content.parts:
+                                            part_text: str = part.text or ""
+                                            if getattr(part, "thought", False):
+                                                thoughts += part_text
+                                            elif part_text:
+                                                text += part_text
+                                    cb.record_success()
+                                    return VromlixResponse(
+                                        text or (resp.text or ""), thoughts, resp.usage_metadata
+                                    )
+                            except Exception as ge:
+                                google_last_err = ge
+                                ge_str = str(ge)
+                                ge_lower = ge_str.lower()
+                                if any(
+                                    tok in ge_lower
+                                    for tok in [
+                                        "429",
+                                        "quota",
+                                        "503",
+                                        "overloaded",
+                                        "rate_limit",
+                                        "403",
+                                        "permission_denied",
+                                        "api key not valid",
+                                        "api_key_invalid",
+                                        "resource_exhausted",
+                                    ]
+                                ):
+                                    self.report_exhaustion(api_key, provider="gemini", error_msg=ge_str)
+                                    time.sleep(0.5)
+                                    continue
+                                raise
+
+                        raise RuntimeError(f"Google keys exhausted/failed: {google_last_err}")
 
                     case "github":
-                        import instructor
                         from openai import OpenAI
 
                         token = self.get_secret("GITHUB_TOKEN")
                         if not token:
                             continue
-                        client_gh = OpenAI(
+                        with OpenAI(
                             base_url="https://models.inference.ai.azure.com", api_key=token
-                        )
-                        final_user = (
-                            f"[SYSTEM: Think step by step]\n{user_prompt}"
-                            if thinking
-                            else user_prompt
-                        )
+                        ) as client_gh:
+                            final_user = (
+                                f"[SYSTEM: Think step by step]\n{user_prompt}"
+                                if thinking
+                                else user_prompt
+                            )
 
-                        if response_model:
-                            instr_gh = instructor.from_openai(client_gh)
-                            res = instr_gh.chat.completions.create(
+                            if response_model:
+                                import instructor
+
+                                target_model, is_list_wrapper = _unwrap_response_model(response_model)
+                                instr_gh = instructor.from_openai(client_gh)
+                                res = instr_gh.chat.completions.create(
+                                    model=prov["model"],
+                                    messages=[
+                                        {"role": "system", "content": system_prompt},
+                                        {"role": "user", "content": final_user},
+                                    ],
+                                    response_model=target_model,
+                                    max_retries=1,
+                                )
+                                cb.record_success()
+                                return res.items if is_list_wrapper else res
+
+                            resp_gh = client_gh.chat.completions.create(
                                 model=prov["model"],
                                 messages=[
                                     {"role": "system", "content": system_prompt},
                                     {"role": "user", "content": final_user},
                                 ],
-                                response_model=response_model,
+                                temperature=0.1,
+                            )
+                            raw_text_gh: str = resp_gh.choices[0].message.content or ""
+                            thoughts_match = re.search(r"<thought>(.*?)</thought>", raw_text_gh, re.DOTALL)
+                            clean_text = re.sub(
+                                r"<thought>.*?</thought>", "", raw_text_gh, flags=re.DOTALL
+                            ).strip()
+                            final_thoughts = (
+                                thoughts_match.group(1).strip()
+                                if thoughts_match
+                                else (f"Rescue via {prov['id'].upper()}..." if thinking else "")
+                            )
+                            _usage = resp_gh.usage
+                            usage = VromlixUsage(
+                                _usage.prompt_tokens if _usage else 0,
+                                _usage.completion_tokens if _usage else 0,
                             )
                             cb.record_success()
-                            return res
-
-                        resp_gh = client_gh.chat.completions.create(
-                            model=prov["model"],
-                            messages=[
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": final_user},
-                            ],
-                            temperature=0.1,
-                        )
-                        raw_text: str = resp_gh.choices[0].message.content or ""
-                        thoughts_match = re.search(r"<thought>(.*?)</thought>", raw_text, re.DOTALL)
-                        clean_text = re.sub(
-                            r"<thought>.*?</thought>", "", raw_text, flags=re.DOTALL
-                        ).strip()
-                        final_thoughts = (
-                            thoughts_match.group(1).strip()
-                            if thoughts_match
-                            else (f"Rescue via {prov['id'].upper()}..." if thinking else "")
-                        )
-                        _usage = resp_gh.usage
-                        usage = VromlixUsage(
-                            _usage.prompt_tokens if _usage else 0,
-                            _usage.completion_tokens if _usage else 0,
-                        )
-                        cb.record_success()
-                        return VromlixResponse(clean_text, final_thoughts, usage)
+                            return VromlixResponse(clean_text, final_thoughts, usage)
 
                     case "local_llama_cpp":
-                        # Fallback 3: Supervivencia Zero-Internet
                         logging.warning(
                             f"🛡️ Activando Fallback Local (Zero-Internet): {prov['model']}"
                         )
@@ -1006,21 +1236,18 @@ class VromlixOrchestrator:
                             user_prompt=user_prompt,
                         )
 
-                        # Si se requiere JSON, intentamos parsearlo (SOTA Blindado)
                         if response_model:
                             try:
-                                import json
-
-                                # 1. Limpiar posibles bloques markdown (```json ... ```)
+                                target_model, is_list_wrapper = _unwrap_response_model(response_model)
                                 clean_text = re.sub(
                                     r"```(?:json)?\n?(.*?)\n?```", r"\1", text, flags=re.DOTALL
                                 )
-
-                                # 2. Extraer el objeto JSON puro
                                 json_match = re.search(r"\{.*\}", clean_text, re.DOTALL)
                                 if json_match:
                                     parsed = json.loads(json_match.group(0))
-                                    return response_model(**parsed)
+                                    obj = target_model(**parsed)
+                                    cb.record_success()
+                                    return obj.items if is_list_wrapper else obj
                                 else:
                                     raise ValueError("No JSON object found in local model output.")
                             except Exception as e:
@@ -1036,29 +1263,22 @@ class VromlixOrchestrator:
                 last_error = str(e)
                 cb.record_failure()
 
-                # Manejo SOTA de Error 429 (Exponential Backoff para Groq y Gemini)
                 if any(
                     err in last_error.lower()
-                    for err in ["429", "quota", "503", "overloaded", "rate_limit"]
+                    for err in ["429", "quota", "503", "overloaded", "rate_limit", "resource_exhausted"]
                 ):
-                    wait_time = 60.0
-                    if prov["id"] == "groq" and hasattr(e, "response") and e.response is not None:
-                        wait_time = float(e.response.headers.get("retry-after", 60.0))
-
-                    logging.warning(
-                        f"⏳ {prov['id'].upper()} Rate Limit (429). "
-                        f"Pausando {wait_time}s antes de rotar..."
-                    )
-                    time.sleep(wait_time)
-
-                    if prov["id"] in ["google", "groq"]:
+                    if prov["id"] in ["google", "groq"] and api_key:
                         self.report_exhaustion(api_key, provider=prov["id"], error_msg=last_error)
+                    logging.warning(
+                        f"⏳ {prov['id'].upper()} Rate Limit / Saturado. Saltando al siguiente fallback..."
+                    )
+                    time.sleep(0.5)
                     continue
 
                 logging.error(f"❌ Error en {prov['id']}: {last_error}")
-                continue  # Intenta el siguiente fallback
+                continue
 
-        return VromlixResponse(f"CRITICAL ERROR: All 4 providers failed. Last error: {last_error}")
+        return VromlixResponse(f"CRITICAL ERROR: All providers failed. Last error: {last_error}")
 
     def update_knowledge_base(
         self, source_folder_name: str, db_filename: str, exclude_list: list[str] | None = None
