@@ -331,6 +331,8 @@ class ActiveKeyManager:
             or "perday" in error_lower
             or "generaterequestsperday" in error_lower
             or "daily" in error_lower
+            or "rpd" in error_lower
+            or "tpd" in error_lower
         ):
             m_ret = re.search(r"retry in\s+(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", error_lower)
             if m_ret:
@@ -341,9 +343,16 @@ class ActiveKeyManager:
             else:
                 duration = 3600.0
             logging.warning(
-                f"🔴 [KeyManager] Daily 20 RPD exhausted. Key suspended for {duration / 3600.0:.1f}h."
+                f"🔴 [KeyManager] Daily RPD/TPD limit exhausted. Key suspended for {duration / 3600.0:.1f}h."
             )
-        elif "quota" in error_lower or "exhausted" in error_lower:
+        elif (
+            "quota" in error_lower
+            or "exhausted" in error_lower
+            or "rate_limit" in error_lower
+            or "rate limit" in error_lower
+            or "too many requests" in error_lower
+            or "429" in error_lower
+        ):
             duration = 75.0
             logging.warning("🟡 [KeyManager] RPM/TPM rate limit (429). Key suspended for 75s.")
         elif "503" in error_lower or "unavailable" in error_lower or "high demand" in error_lower:
