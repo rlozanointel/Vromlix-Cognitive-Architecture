@@ -226,17 +226,23 @@ class ActiveKeyManager:
         keys: list[str],
         cooldown_seconds: float = 61.0,
         db_path: str | None = None,
+        min_call_interval: float = 1.1,
     ):
         import random
 
         self.keys = keys
         self.cooldown = cooldown_seconds
+        self.min_call_interval = min_call_interval
         self.db_path = db_path
         self.last_used = dict.fromkeys(keys, 0.0)
         self.suspended_until = dict.fromkeys(keys, 0.0)
         self.recent_failures: list[float] = []
         self.current_idx = random.randint(0, max(0, len(keys) - 1)) if keys else 0
         self._db_lock = threading.Lock()
+        self._pace_lock = threading.Lock()
+        self._last_call_ts: float = 0.0
+        self.global_throttle_until: float = 0.0
+        self.consecutive_429: int = 0
         self._db_conn: sqlite3.Connection | None = None
 
         logging.getLogger("instructor").setLevel(logging.ERROR)
@@ -281,9 +287,27 @@ class ActiveKeyManager:
         except Exception as e:
             logging.error(f"Error loading DB suspensions: {e}")
 
+    def wait_for_pacing_slot(self):
+        """Enforces global anti-burst spacing and 429 cooldown across all threads."""
+        with self._pace_lock:
+            now_pace = time.time()
+            gt = self.global_throttle_until - now_pace
+            if gt > 0:
+                time.sleep(min(gt, 60.0))
+                now_pace = time.time()
+            elapsed = now_pace - self._last_call_ts
+            if 0.0 <= elapsed < self.min_call_interval:
+                time.sleep(self.min_call_interval - elapsed)
+            self._last_call_ts = time.time()
+
+    def record_success(self):
+        """Resets consecutive 429 burst counter after a clean API response."""
+        self.consecutive_429 = 0
+
     def get_fresh_key(self) -> str | None:
         if not self.keys:
             return None
+        self.wait_for_pacing_slot()
         now = time.time()
 
         def _wait_needed(key: str) -> float:
@@ -354,7 +378,14 @@ class ActiveKeyManager:
             or "429" in error_lower
         ):
             duration = 75.0
+            self.consecutive_429 += 1
             logging.warning("🟡 [KeyManager] RPM/TPM rate limit (429). Key suspended for 75s.")
+            if self.consecutive_429 >= 3:
+                self.global_throttle_until = max(self.global_throttle_until, now + 45.0)
+                self.consecutive_429 = 0
+                logging.warning(
+                    "🛑 [KeyManager] 3 rechazos 429 seguidos. Pausa global anti-ráfaga de 45s."
+                )
         elif "503" in error_lower or "unavailable" in error_lower or "high demand" in error_lower:
             duration = 25.0
             logging.warning("🟡 [KeyManager] Temporary saturation (503). Key suspended for 25s.")
@@ -381,9 +412,10 @@ class ActiveKeyManager:
                         logging.error(f"Error saving suspension to DB: {e}")
 
             self.recent_failures = [f for f in self.recent_failures if now - f < 60]
-            if len(self.keys) < 10 and len(self.recent_failures) > 5:
+            if len(self.recent_failures) > 5:
+                self.global_throttle_until = max(self.global_throttle_until, now + 15.0)
                 logging.warning(
-                    "🛑 [KeyManager] Multiple failures detected. Tactical 15s pause "
+                    "🛑 [KeyManager] Multiple failures detected. Global 15s pause "
                     "to prevent IP ban."
                 )
                 time.sleep(15)
@@ -1036,6 +1068,7 @@ class VromlixOrchestrator:
                                     if is_pydantic_schema:
                                         raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text).strip()
                                         parsed = target_model.model_validate_json(raw_json)
+                                        self.key_manager.record_success()
                                         cb.record_success()
                                         return parsed.items if is_list_wrapper else parsed
                                     usage_meta = res_data.get("usageMetadata") or {}
@@ -1043,6 +1076,7 @@ class VromlixOrchestrator:
                                         usage_meta.get("promptTokenCount", 0),
                                         usage_meta.get("candidatesTokenCount", 0),
                                     )
+                                    self.key_manager.record_success()
                                     cb.record_success()
                                     return VromlixResponse(raw_text, "", usage)
                                 except urllib.error.HTTPError as he:
@@ -1055,7 +1089,7 @@ class VromlixOrchestrator:
                                     google_last_err = RuntimeError(ge_str)
                                     if he.code in (429, 503, 403, 400):
                                         self.report_exhaustion(api_key, provider="gemini", error_msg=ge_str)
-                                        time.sleep(0.35)
+                                        time.sleep(1.1)
                                         continue
                                     raise google_last_err from he
                                 except Exception as ge:
@@ -1071,7 +1105,7 @@ class VromlixOrchestrator:
                                         ]
                                     ):
                                         self.report_exhaustion(api_key, provider="gemini", error_msg=ge_str)
-                                        time.sleep(0.35)
+                                        time.sleep(1.1)
                                         continue
                                     raise
 
@@ -1104,6 +1138,7 @@ class VromlixOrchestrator:
                                             raw_json = (resp.text or "").strip()
                                             raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json).strip()
                                             parsed = target_model.model_validate_json(raw_json)
+                                            self.key_manager.record_success()
                                             cb.record_success()
                                             return parsed.items if is_list_wrapper else parsed
                                         else:
@@ -1121,6 +1156,7 @@ class VromlixOrchestrator:
                                                 response_model=response_model,
                                                 max_retries=1,
                                             )
+                                            self.key_manager.record_success()
                                             cb.record_success()
                                             return res
 
@@ -1147,6 +1183,7 @@ class VromlixOrchestrator:
                                                 thoughts += part_text
                                             elif part_text:
                                                 text += part_text
+                                    self.key_manager.record_success()
                                     cb.record_success()
                                     return VromlixResponse(
                                         text or (resp.text or ""), thoughts, resp.usage_metadata
@@ -1171,7 +1208,7 @@ class VromlixOrchestrator:
                                     ]
                                 ):
                                     self.report_exhaustion(api_key, provider="gemini", error_msg=ge_str)
-                                    time.sleep(0.5)
+                                    time.sleep(1.1)
                                     continue
                                 raise
 
